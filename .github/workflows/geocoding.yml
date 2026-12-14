@@ -1,0 +1,30 @@
+name: Borussia Standortautomatik
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  connection-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Datenbankverbindung testen
+        env:
+          PGHOST: ${{ secrets.GEOCODER_HOST }}
+          PGPASSWORD: ${{ secrets.GEOCODER_PASSWORD }}
+          PGUSER: scouting_geocoder.iiqhtsosbkybxemdfdbs
+          PGDATABASE: postgres
+          PGPORT: "5432"
+          PGSSLMODE: require
+          PGCONNECT_TIMEOUT: "15"
+
+        run: |
+          psql -v ON_ERROR_STOP=1 -c "
+            SELECT current_user;
+            SELECT count(id) AS vereine
+            FROM public.clubs;
+          "
