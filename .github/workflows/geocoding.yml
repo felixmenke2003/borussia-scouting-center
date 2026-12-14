@@ -6,16 +6,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: borussia-geocoding
+  cancel-in-progress: false
+
 jobs:
-  connection-test:
+  geocoding:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
-      - name: Datenbankverbindung testen
+      - name: Python-Bibliothek installieren
+        run: python3 -m pip install psycopg2-binary
+
+      - name: Vereinsstandorte aktualisieren
         env:
           PGHOST: ${{ secrets.GEOCODER_HOST }}
           PGPASSWORD: ${{ secrets.GEOCODER_PASSWORD }}
+          GEOAPIFY_API_KEY: ${{ secrets.GEOAPIFY_API_KEY }}
           PGUSER: scouting_geocoder.iiqhtsosbkybxemdfdbs
           PGDATABASE: postgres
           PGPORT: "5432"
@@ -23,8 +31,98 @@ jobs:
           PGCONNECT_TIMEOUT: "15"
 
         run: |
-          psql -v ON_ERROR_STOP=1 -c "
-            SELECT current_user;
-            SELECT count(id) AS vereine
-            FROM public.clubs;
-          "
+          python3 <<'PY'
+          import os
+          import json
+          import time
+          import urllib.parse
+          import urllib.request
+          import psycopg2
+
+          conn = psycopg2.connect("")
+          cur = conn.cursor()
+
+          cur.execute("""
+              SELECT id, name, location_address
+              FROM public.clubs
+              WHERE geocoding_status = 'pending'
+              AND location_address IS NOT NULL
+              ORDER BY id
+              LIMIT 100
+          """)
+
+          clubs = cur.fetchall()
+          conn.commit()
+          success = 0
+          failed = 0
+
+          print(f"Verarbeite {len(clubs)} Mannschaften")
+
+          for club_id, name, address in clubs:
+              try:
+                  params = urllib.parse.urlencode({
+                      "text": address + ", Nordrhein-Westfalen, Deutschland",
+                      "format": "json",
+                      "filter": "countrycode:de",
+                      "limit": 1,
+                      "apiKey": os.environ["GEOAPIFY_API_KEY"]
+                  })
+
+                  url = (
+                      "https://api.geoapify.com/v1/geocode/search?"
+                      + params
+                  )
+
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      data = json.load(response)
+
+                  results = data.get("results", [])
+
+                  if not results:
+                      raise ValueError("Kein Standort gefunden")
+
+                  result = results[0]
+                  lat = float(result["lat"])
+                  lon = float(result["lon"])
+                  confidence = result.get("rank", {}).get("confidence", 0)
+
+                  if confidence < 0.8:
+                      raise ValueError("Standort unsicher")
+
+                  if not (50 <= lat <= 53 and 5 <= lon <= 10):
+                      raise ValueError("Standort unplausibel")
+
+                  source = result.get("datasource", {})
+                  attribution = "Geoapify / " + source.get(
+                      "attribution", "OpenStreetMap contributors"
+                  )
+
+                  cur.execute("""
+                      UPDATE public.clubs
+                      SET latitude = %s,
+                          longitude = %s,
+                          geocoding_status = 'completed',
+                          geocoded_at = now(),
+                          geocoding_source = %s
+                      WHERE id = %s
+                      AND geocoding_status = 'pending'
+                  """, (lat, lon, attribution, club_id))
+
+                  conn.commit()
+                  success += 1
+                  print(f"OK: {name}")
+
+              except Exception:
+                  conn.rollback()
+                  failed += 1
+                  print(f"Pruefung erforderlich: {name}")
+
+              time.sleep(1)
+
+          cur.close()
+          conn.close()
+
+          print("-------------------------")
+          print(f"Erfolgreich: {success}")
+          print(f"Offen: {failed}")
+          PY
